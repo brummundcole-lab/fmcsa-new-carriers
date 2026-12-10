@@ -153,6 +153,53 @@ class NewCarriersTest(unittest.TestCase):
         self.assertEqual(nc.add_months(date(2026, 1, 31), 1), date(2026, 2, 28))
         self.assertEqual(nc.add_months(date(2026, 12, 6), 12), date(2027, 12, 6))
 
+    # Already-routed carriers (--seen)
+
+    def seen_path(self):
+        return os.path.join(self._tmp.name, "routed.csv")
+
+    def test_first_run_creates_seen_file(self):
+        rows = self.run_main("--since", "2026-11-01", "--seen", self.seen_path())
+        with open(self.seen_path(), newline="", encoding="utf-8") as f:
+            seen = {r["usdot_number"] for r in csv.DictReader(f)}
+        self.assertEqual(seen, set(rows))
+        self.assertEqual(len(seen), len(FIXTURE))
+
+    def test_repeat_run_returns_only_new_carriers(self):
+        self.run_main("--since", "2026-11-01", "--seen", self.seen_path())
+        late = {"dot_number": "4000007", "legal_name": "LATE ARRIVAL LLC", "add_date": "20261205",
+                "status_code": "A", "carrier_operation": "A", "classdef": "AUTHORIZED FOR HIRE",
+                "hm_ind": "N", "power_units": "3", "total_drivers": "3", "phy_state": "AZ"}
+        FIXTURE.append(late)
+        try:
+            rows = self.run_main("--since", "2026-11-01", "--seen", self.seen_path())
+        finally:
+            FIXTURE.remove(late)
+        self.assertEqual(set(rows), {"4000007"})
+
+    def test_nothing_new_overwrites_old_output(self):
+        self.run_main("--since", "2026-11-01", "--seen", self.seen_path())
+        rows = self.run_main("--since", "2026-11-01", "--seen", self.seen_path())
+        self.assertEqual(rows, {})  # header only, not the first run's rows
+
+    def test_filtered_out_carriers_are_not_marked_routed(self):
+        self.run_main("--since", "2026-11-01", "--min-drivers", "2", "--seen", self.seen_path())
+        rows = self.run_main("--since", "2026-11-01", "--seen", self.seen_path())
+        self.assertIn("4000001", rows)  # one driver, filtered out on the first run
+
+    def test_bad_seen_file_stops_instead_of_guessing(self):
+        with open(self.seen_path(), "w", encoding="utf-8") as f:
+            f.write("dot,when\n4000001,2026-12-01\n")
+        with self.assertRaises(SystemExit):
+            self.run_main("--since", "2026-11-01", "--seen", self.seen_path())
+
+    def test_default_lookback_is_ten_days(self):
+        self.assertEqual(nc.DEFAULT_LOOKBACK_DAYS, 10)
+        self.run_main()
+        expected = date.fromordinal(date.today().toordinal() - 10)
+        self.assertEqual(self.captured["where"],
+                         f"add_date >= '{expected:%Y%m%d}' AND status_code = 'A'")
+
 
 if __name__ == "__main__":
     unittest.main()

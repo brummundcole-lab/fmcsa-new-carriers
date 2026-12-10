@@ -14,8 +14,9 @@ https://data.transportation.gov/profile/edit/developer_settings and set it:
     export SODA_APP_TOKEN=your_token
 
 Usage:
-    python3 new_carriers.py                         # carriers added since yesterday
-    python3 new_carriers.py --days 7                # last 7 days
+    python3 new_carriers.py                         # carriers added in the last 10 days
+    python3 new_carriers.py --seen routed.csv       # only carriers not routed before
+    python3 new_carriers.py --days 3                # last 3 days
     python3 new_carriers.py --days 7 --min-drivers 2 --states CA,NV,AZ
     python3 new_carriers.py --interstate-only --out ca_new.csv
     python3 new_carriers.py --include-contacts      # adds email and phone columns
@@ -26,6 +27,10 @@ Notes:
   businesses, so the census email and phone are often personal. Follow
   CAN-SPAM for email, and get consent before calling or texting cell
   phones (TCPA). Keep the file out of shared or public folders.
+- Late records: FMCSA loads some carriers days after their add date. In
+  one check, 28% of the carriers added Dec 4 to 6, 2026 were not in the
+  census yet on Dec 7. So the default lookback is 10 days, and --seen keeps
+  a file of USDOT numbers already routed so repeat runs only return new ones.
 - Audit timing: FMCSA performs a safety audit on new interstate carriers
   within 12 months for property carriers and within 120 days for passenger
   carriers (49 CFR Part 385). The script estimates the deadline from the
@@ -47,7 +52,7 @@ ENDPOINT = "https://data.transportation.gov/resource/az4n-8mr2.json"
 PAGE_SIZE = 50000  # SODA maximum rows per request
 
 # Fleet size tiers (by driver count, falling back to power units).
-# (upper bound inclusive, tier name, motion). Adjust to Foley's real routing.
+# (upper bound inclusive, tier name, motion). Adjust to your team's routing.
 TIERS = [
     (1, "Owner-operator", "Self-serve"),
     (10, "Small fleet (2 to 10)", "Self-serve"),
@@ -60,6 +65,11 @@ PROPERTY_AUDIT_MONTHS = 12
 PROPERTY_OUTREACH_START_MONTHS = 6
 PROPERTY_OUTREACH_END_MONTHS = 9
 PASSENGER_AUDIT_DAYS = 120
+
+# FMCSA loads some records days after their add date, so look back further
+# than one day and use --seen to skip carriers already routed.
+DEFAULT_LOOKBACK_DAYS = 10
+SEEN_FIELDS = ["usdot_number", "first_routed", "added_date", "fleet_tier"]
 
 OPERATION_LABELS = {
     "A": "Interstate",
@@ -283,12 +293,44 @@ def in_range(value, low, high):
     return True
 
 
+def load_seen(path):
+    """Read the file of USDOT numbers already routed. A missing file means a first run."""
+    if not os.path.exists(path):
+        return {}
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames or "usdot_number" not in reader.fieldnames:
+            raise SystemExit(f"{path} has no usdot_number column. Not guessing which "
+                             "carriers were already routed; fix or remove the file.")
+        return {r["usdot_number"]: r for r in reader if r.get("usdot_number")}
+
+
+def save_seen(path, seen, new_rows, today):
+    """Add newly routed carriers to the seen file, writing a temp file first."""
+    merged = dict(seen)
+    for r in new_rows:
+        merged[r["usdot_number"]] = {
+            "usdot_number": r["usdot_number"],
+            "first_routed": today.isoformat(),
+            "added_date": r["added_date"],
+            "fleet_tier": r["fleet_tier"],
+        }
+    tmp = path + ".tmp"
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=SEEN_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(merged.values())
+    os.replace(tmp, path)
+
+
 TIER_ORDER = {name: i for i, (_, name, _) in enumerate(reversed(TIERS))}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Pull new FMCSA carriers and tag them for outreach.")
-    parser.add_argument("--days", type=int, default=1, help="Look back this many days (default 1).")
+    parser.add_argument("--days", type=int, default=DEFAULT_LOOKBACK_DAYS,
+                        help=f"Look back this many days (default {DEFAULT_LOOKBACK_DAYS}). "
+                             "Some records arrive days late, so a short lookback misses carriers.")
     parser.add_argument("--since", help="Start date YYYY-MM-DD (overrides --days).")
     parser.add_argument("--status", default="A", help="Census status: A active, I inactive, P pending. Use '' for all.")
     parser.add_argument("--states", help="Comma-separated state codes, e.g. CA,NV,AZ.")
@@ -300,6 +342,8 @@ def main(argv=None):
     parser.add_argument("--include-contacts", action="store_true", help="Add officer, email and phone columns.")
     parser.add_argument("--out", help="Output CSV path (default new_carriers_<date>.csv).")
     parser.add_argument("--input", help="Read records from a saved JSON or CSV file instead of the API.")
+    parser.add_argument("--seen", help="CSV of USDOT numbers already routed. Those are skipped, and "
+                                       "new ones are added to it after the output is written.")
     args = parser.parse_args(argv)
 
     since = (datetime.strptime(args.since, "%Y-%m-%d").date()
@@ -324,14 +368,24 @@ def main(argv=None):
     rows.sort(key=lambda r: (TIER_ORDER.get(r["fleet_tier"], 99),
                              -(r["fleet_size_used"] or 0), r["added_date"]))
 
-    out = args.out or f"new_carriers_{date.today():%Y-%m-%d}.csv"
-    if rows:
-        with open(out, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-            writer.writeheader()
-            writer.writerows(rows)
+    seen = load_seen(args.seen) if args.seen else {}
+    before_seen = len(rows)
+    rows = [r for r in rows if r["usdot_number"] not in seen]
+    skipped = before_seen - len(rows)
 
-    print(f"{len(records)} carriers pulled, {len(rows)} after filters.")
+    # Always write the file, header only when nothing is new, so an old
+    # output at the same path is never mistaken for this run's results.
+    out = args.out or f"new_carriers_{date.today():%Y-%m-%d}.csv"
+    fieldnames = list(enrich({}, args.include_contacts).keys())
+    with open(out, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    if args.seen and rows:
+        save_seen(args.seen, seen, rows, date.today())
+
+    print(f"{len(records)} carriers pulled, {before_seen} after filters, "
+          f"{skipped} already routed, {len(rows)} new.")
     counts = {}
     for r in rows:
         counts[(r["fleet_tier"], r["motion"])] = counts.get((r["fleet_tier"], r["motion"]), 0) + 1
@@ -340,7 +394,7 @@ def main(argv=None):
     if rows:
         print(f"Saved to {out}")
     else:
-        print("No carriers matched; no file written.")
+        print(f"No new carriers. Wrote a header-only file to {out}.")
 
 
 if __name__ == "__main__":

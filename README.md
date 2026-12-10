@@ -27,8 +27,9 @@ New carriers have to set up drug and alcohol testing, driver files and motor veh
 Python 3.8+, standard library only.
 
 ```bash
-python3 new_carriers.py                          # carriers added since yesterday
-python3 new_carriers.py --days 7                 # last 7 days
+python3 new_carriers.py                          # carriers added in the last 10 days
+python3 new_carriers.py --seen routed.csv        # only carriers not routed on an earlier run
+python3 new_carriers.py --days 3                 # last 3 days
 python3 new_carriers.py --since 2026-12-04 --states CA,NV,AZ --interstate-only
 python3 new_carriers.py --min-drivers 11         # mid-size and up
 python3 new_carriers.py --input saved.csv        # re-run on a saved file, no API call
@@ -51,6 +52,20 @@ The query for carriers added Dec 4 to 6, 2026 returned 495 active carriers:
 
 264 of the 495 were interstate carriers, so each got an estimated audit date.
 
+## Why a 10-day lookback
+
+FMCSA loads some carriers days after their add date. A pull on Dec 7, 2026 found 495 active carriers added Dec 4 to 6. By Dec 9, the same dates showed 685. So 190 carriers (28%) weren't in the data yet on the first pull, including 94 of the 98 added on Dec 6.
+
+A daily "added since yesterday" job would miss those carriers for good. So the script looks back 10 days by default. `--seen` keeps a file of the USDOT numbers already routed, so a daily run returns only carriers it hasn't sent before, including late arrivals:
+
+```bash
+python3 new_carriers.py --seen routed.csv --out today.csv
+```
+
+- **Only routed carriers get recorded.** A carrier is added to the seen file only after it's written to the output, so a filtered-out carrier can still be picked up later.
+- **No stale files.** When nothing is new, the script still writes a file with just the header, so an old output file is never mistaken for today's results.
+- **A broken seen file stops the run.** If the seen file has no `usdot_number` column, the script stops instead of guessing what was already routed.
+
 ## Data handling
 
 Contact fields (company officer, email, phone, cell phone) are **off by default** and are only added with `--include-contacts`. For one-truck carriers these are often personal details. If you use them for outreach, follow CAN-SPAM for email and get consent where the TCPA requires it for calls and texts. Keep output files out of shared folders. They're ignored by `.gitignore`.
@@ -63,7 +78,7 @@ The tests replace the API call with fictional records, so they run offline:
 python3 -m unittest discover -s tests -v
 ```
 
-They cover query building, contact fields staying off by default, tiers, the review paths for missing and mismatched counts, audit windows for property, passenger and intrastate carriers, post-pull filters, and month-end date math.
+They cover query building, the 10-day default, contact fields staying off by default, tiers, the review paths for missing and mismatched counts, audit windows for property, passenger and intrastate carriers, post-pull filters, month-end date math, and the seen file: first run, repeat runs that return only late arrivals, filtered carriers left unrecorded, header-only output, and a broken seen file stopping the run.
 
 ## Limits
 
